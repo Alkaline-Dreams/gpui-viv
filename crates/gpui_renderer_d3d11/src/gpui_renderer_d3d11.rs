@@ -1,8 +1,11 @@
+// Changed from GPUI 0.3.0 by Alkaline: see "About this fork" in README.md.
 #![cfg(target_os = "windows")]
 
 mod directx_atlas;
 mod directx_devices;
 mod directx_renderer;
+mod shader_surfaces;
+mod shader_texts;
 
 use std::sync::{
     Arc,

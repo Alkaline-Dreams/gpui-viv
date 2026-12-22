@@ -1,3 +1,4 @@
+// Changed from GPUI 0.3.0 by Alkaline: see "About this fork" in README.md.
 #![doc = include_str!("../README.md")]
 #![warn(missing_docs)]
 #![allow(clippy::type_complexity)] // Not useful, GPUI makes heavy use of callbacks
@@ -48,6 +49,10 @@ mod path_winding;
 mod platform;
 mod platform_scheduler;
 mod scene;
+#[cfg(target_os = "windows")]
+mod shader_surface;
+#[cfg(target_os = "windows")]
+mod shader_text;
 mod shared_uri;
 mod spring;
 mod style;
@@ -137,6 +142,10 @@ pub use platform::*;
 pub use profiler::*;
 pub use refineable::*;
 pub use scene::*;
+#[cfg(target_os = "windows")]
+pub use shader_surface::*;
+#[cfg(target_os = "windows")]
+pub use shader_text::*;
 pub use shared_uri::*;
 pub use spring::*;
 pub use style::*;

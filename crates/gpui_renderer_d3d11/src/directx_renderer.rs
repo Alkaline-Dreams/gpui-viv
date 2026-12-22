@@ -1,4 +1,6 @@
+// Changed from GPUI 0.3.0 by Alkaline: see "About this fork" in README.md.
 use std::{
+    num::NonZeroU64,
     ops::Range,
     slice,
     sync::{
@@ -10,8 +12,9 @@ use std::{
 use anyhow::{Context, Result};
 use gpui::{
     AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
-    PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow,
-    Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene,
+    ShaderContent, ShaderTextPlacement, Shadow, Size, SubpixelSprite, Underline,
+    WindowBackgroundAppearance, quad_depth, quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(feature = "test-support")]
@@ -67,6 +70,8 @@ use crate::FontRenderingParams;
 use crate::directx_atlas::DirectXAtlas;
 use crate::directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
 use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
+use crate::shader_surfaces::ShaderSurfaces;
+use crate::shader_texts::ShaderTexts;
 
 const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
@@ -79,6 +84,10 @@ pub struct D3D11Renderer {
     resources: Option<DirectXResources>,
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,
+    shader_surfaces: ShaderSurfaces,
+    shader_texts: ShaderTexts,
+    /// The scene whose primitives are in the buffers.
+    uploaded: Option<NonZeroU64>,
     direct_composition: Option<DirectComposition>,
     font_rendering_params: FontRenderingParams,
     invalidate_devices: Arc<AtomicBool>,
@@ -229,6 +238,9 @@ impl D3D11Renderer {
             resources: Some(resources),
             globals,
             pipelines,
+            shader_surfaces: ShaderSurfaces::default(),
+            shader_texts: ShaderTexts::default(),
+            uploaded: None,
             direct_composition,
             font_rendering_params,
             invalidate_devices,
@@ -390,6 +402,9 @@ impl D3D11Renderer {
         self.resources = Some(resources);
         self.globals = globals;
         self.pipelines = pipelines;
+        self.shader_surfaces.clear();
+        self.shader_texts.clear();
+        self.uploaded = None;
         self.direct_composition = direct_composition;
         self.skip_draws = true;
         Ok(())
@@ -421,6 +436,9 @@ impl D3D11Renderer {
         background_appearance: WindowBackgroundAppearance,
     ) -> Result<()> {
         let depth_scale = quad_depth_scale(scene.quads.len());
+        let devices = self.devices.as_ref().context("devices missing")?;
+        self.shader_surfaces
+            .draw_images(&devices.device, &devices.device_context, &scene.surfaces);
         self.pre_draw(
             &match background_appearance {
                 WindowBackgroundAppearance::Opaque => [1.0f32; 4],
@@ -428,7 +446,12 @@ impl D3D11Renderer {
             },
             depth_scale,
         )?;
-        self.upload_scene_buffers(scene)?;
+        // It's the same one when only shader surfaces changed.
+        if self.uploaded.is_none() || self.uploaded != scene.revision() {
+            self.uploaded = None;
+            self.upload_scene_buffers(scene)?;
+            self.uploaded = scene.revision();
+        }
 
         let annotation = self
             .devices
@@ -448,6 +471,7 @@ impl D3D11Renderer {
 
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
+        let mut batch_depth = 0.;
         for batch in scene.batches() {
             let _annotation = annotation
                 .as_ref()
@@ -460,6 +484,7 @@ impl D3D11Renderer {
             } else {
                 let depth = quad_depth(quad_cursor, depth_scale);
                 self.set_viewport_depth_range(depth, depth)?;
+                batch_depth = depth;
             }
 
             match batch {
@@ -486,7 +511,7 @@ impl D3D11Renderer {
                 PrimitiveBatch::PolychromeSprites { texture_id, range } => {
                     self.draw_polychrome_sprites(texture_id, range.start, range.len())
                 }
-                PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
+                PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces, range, batch_depth),
                 // Native views are only composited on macOS.
                 PrimitiveBatch::NativeViews(_) => Ok(()),
             }
@@ -755,7 +780,8 @@ impl D3D11Renderer {
             )?;
         }
 
-        Ok(())
+        self.shader_texts
+            .upload(&devices.device, &devices.device_context, &scene.surfaces)
     }
 
     fn draw_shadows(&mut self, start: usize, len: usize) -> Result<()> {
@@ -900,10 +926,64 @@ impl D3D11Renderer {
         )
     }
 
-    fn draw_surfaces(&mut self, surfaces: &[PaintSurface]) -> Result<()> {
-        if surfaces.is_empty() {
-            return Ok(());
+    fn draw_surfaces(
+        &mut self,
+        surfaces: &[PaintSurface],
+        range: Range<usize>,
+        depth: f32,
+    ) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let context = &devices.device_context;
+        let viewport = self
+            .resources
+            .as_ref()
+            .context("resources missing")?
+            .viewport;
+        for ix in range {
+            let surface = &surfaces[ix];
+            if let ShaderContent::Surface(_) = surface.content {
+                self.shader_surfaces.draw_on_window(
+                    context,
+                    &self.globals.sampler,
+                    surface,
+                    viewport,
+                    depth,
+                )?;
+                continue;
+            }
+            // SAFETY: a plain Direct3D call with a local slice.
+            unsafe {
+                context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                    MinDepth: depth,
+                    MaxDepth: depth,
+                    ..viewport
+                }]))
+            };
+            let font = &self.font_rendering_params;
+            self.shader_texts.draw(
+                &devices.device,
+                context,
+                &self.atlas,
+                ix,
+                surface,
+                ShaderTextPlacement {
+                    window_size: [viewport.Width, viewport.Height],
+                    gamma_ratios: font.gamma_ratios,
+                    grayscale_enhanced_contrast: font.grayscale_enhanced_contrast,
+                    subpixel_enhanced_contrast: font.subpixel_enhanced_contrast,
+                    is_bgr: font.is_bgr as u32,
+                    ..Default::default()
+                },
+            )?;
         }
+        // The next batch sets the viewport.
+        let globals = &self.globals.global_params_buffer;
+        let batch = &self.globals.batch_params_buffer;
+        // SAFETY: plain Direct3D calls with local slices.
+        unsafe {
+            context.VSSetConstantBuffers(0, Some(&[globals.clone(), batch.clone()]));
+            context.PSSetConstantBuffers(0, Some(&[globals.clone(), None]));
+        };
         Ok(())
     }
 
@@ -1152,16 +1232,16 @@ struct BatchParams {
     _padding: [u32; 3],
 }
 
-struct StructuredBuffer<T> {
+pub(crate) struct StructuredBuffer<T> {
     label: &'static str,
     buffer: ID3D11Buffer,
     capacity: usize,
-    view: Option<ID3D11ShaderResourceView>,
+    pub(crate) view: Option<ID3D11ShaderResourceView>,
     _marker: std::marker::PhantomData<T>,
 }
 
 impl<T> StructuredBuffer<T> {
-    fn new(device: &ID3D11Device, label: &'static str, capacity: usize) -> Result<Self> {
+    pub(crate) fn new(device: &ID3D11Device, label: &'static str, capacity: usize) -> Result<Self> {
         let buffer = create_buffer(device, std::mem::size_of::<T>(), capacity)?;
         let view = create_buffer_view(device, &buffer)?;
         Ok(StructuredBuffer {
@@ -1173,7 +1253,7 @@ impl<T> StructuredBuffer<T> {
         })
     }
 
-    fn write(
+    pub(crate) fn write(
         &mut self,
         device: &ID3D11Device,
         device_context: &ID3D11DeviceContext,
@@ -1552,7 +1632,7 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
 
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_blend_desc
 #[inline]
-fn create_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
+pub(crate) fn create_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
     let mut desc = D3D11_BLEND_DESC::default();
     desc.RenderTarget[0].BlendEnable = true.into();
     desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
@@ -1570,7 +1650,7 @@ fn create_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
 }
 
 #[inline]
-fn create_opaque_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
+pub(crate) fn create_opaque_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
     let mut desc = D3D11_BLEND_DESC::default();
     desc.RenderTarget[0].BlendEnable = false.into();
     desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
@@ -1588,7 +1668,7 @@ fn create_opaque_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> 
 }
 
 #[inline]
-fn create_depth_stencil_state(
+pub(crate) fn create_depth_stencil_state(
     device: &ID3D11Device,
     write_mask: D3D11_DEPTH_WRITE_MASK,
 ) -> Result<ID3D11DepthStencilState> {
@@ -1616,7 +1696,9 @@ fn create_depth_stencil_state(
 }
 
 #[inline]
-fn create_blend_state_for_subpixel_rendering(device: &ID3D11Device) -> Result<ID3D11BlendState> {
+pub(crate) fn create_blend_state_for_subpixel_rendering(
+    device: &ID3D11Device,
+) -> Result<ID3D11BlendState> {
     let mut desc = D3D11_BLEND_DESC::default();
     desc.RenderTarget[0].BlendEnable = true.into();
     desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
@@ -1637,7 +1719,10 @@ fn create_blend_state_for_subpixel_rendering(device: &ID3D11Device) -> Result<ID
 }
 
 #[inline]
-fn create_vertex_shader(device: &ID3D11Device, bytes: &[u8]) -> Result<ID3D11VertexShader> {
+pub(crate) fn create_vertex_shader(
+    device: &ID3D11Device,
+    bytes: &[u8],
+) -> Result<ID3D11VertexShader> {
     unsafe {
         let mut shader = None;
         device.CreateVertexShader(bytes, None, Some(&mut shader))?;
@@ -1646,7 +1731,10 @@ fn create_vertex_shader(device: &ID3D11Device, bytes: &[u8]) -> Result<ID3D11Ver
 }
 
 #[inline]
-fn create_fragment_shader(device: &ID3D11Device, bytes: &[u8]) -> Result<ID3D11PixelShader> {
+pub(crate) fn create_fragment_shader(
+    device: &ID3D11Device,
+    bytes: &[u8],
+) -> Result<ID3D11PixelShader> {
     unsafe {
         let mut shader = None;
         device.CreatePixelShader(bytes, None, Some(&mut shader))?;
@@ -1705,7 +1793,7 @@ fn create_buffer_view(
 }
 
 #[inline]
-fn update_buffer<T>(
+pub(crate) fn update_buffer<T>(
     device_context: &ID3D11DeviceContext,
     buffer: &ID3D11Buffer,
     data: &[T],

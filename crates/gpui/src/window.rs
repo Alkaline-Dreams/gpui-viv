@@ -1,3 +1,4 @@
+// Changed from GPUI 0.3.0 by Alkaline: see "About this fork" in README.md.
 #[cfg(feature = "profiler")]
 use crate::DebugFrameOverlayMode;
 #[cfg(any(feature = "inspector", debug_assertions))]
@@ -3374,6 +3375,15 @@ impl Window {
         self.invalidator.wake_platform();
     }
 
+    /// Present the last frame again, without drawing any views. The shader
+    /// surfaces in it get their current frames.
+    #[cfg(target_os = "windows")]
+    pub fn present_again(&self) {
+        self.needs_present.set(true);
+        self.platform_window.schedule_frame();
+        self.invalidator.wake_platform();
+    }
+
     /// Schedule a frame to be drawn on the next animation frame.
     ///
     /// This is useful for elements that need to animate continuously, such as a video player or an animated GIF.
@@ -6049,6 +6059,119 @@ impl Window {
             content_mask,
             image_buffer,
         });
+    }
+
+    /// Paint what an application's own shaders draw into the scene for the next
+    /// frame at the current z-index.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    #[cfg(target_os = "windows")]
+    pub fn paint_shader_surface(&mut self, bounds: Bounds<Pixels>, shader: crate::ShaderSurface) {
+        use crate::PaintSurface;
+
+        self.invalidator.debug_assert_paint();
+
+        let bounds = self.snap_bounds(bounds);
+        let content_mask = self.snapped_content_mask();
+        let opacity = self.element_opacity();
+        self.next_frame.scene.insert_primitive(PaintSurface {
+            order: 0,
+            bounds,
+            content_mask,
+            content: crate::ShaderContent::Surface(shader),
+            opacity,
+        });
+    }
+
+    /// Paint glyphs that an application's own shaders draw into the scene for the
+    /// next frame at the current z-index. Nothing shows outside of `bounds`.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    #[cfg(target_os = "windows")]
+    pub fn paint_shader_text(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        text: crate::ShaderText,
+        glyphs: impl IntoIterator<Item = crate::ShaderTextRun>,
+    ) -> Result<()> {
+        use crate::{AtlasTextureKind, PaintSurface, ShaderContent, ShaderTextGlyph};
+
+        self.invalidator.debug_assert_paint();
+
+        let scale_factor = self.scale_factor();
+        let mut placed = Vec::new();
+        for glyph in glyphs {
+            let subpixel_rendering = !glyph.is_emoji
+                && self.should_use_subpixel_rendering(glyph.font_id, glyph.font_size);
+            let variants = if glyph.is_emoji {
+                1.
+            } else {
+                SUBPIXEL_VARIANTS_X as f32
+            };
+            let origin = glyph.origin.scale(scale_factor);
+            let x = round_half_toward_zero(origin.x.0 * variants) / variants;
+            let params = RenderGlyphParams {
+                font_id: glyph.font_id,
+                glyph_id: glyph.glyph_id,
+                font_size: glyph.font_size,
+                subpixel_variant: Point::new((x.fract() * variants) as u8, 0),
+                scale_factor,
+                is_emoji: glyph.is_emoji,
+                subpixel_rendering,
+                dilation: 0,
+            };
+            let (raster_bounds, tile) =
+                self.glyph_cache
+                    .resolve_glyph(params, &self.text_system, &self.sprite_atlas)?;
+            let Some(tile) = tile else { continue };
+            let left = x.trunc() + raster_bounds.origin.x.0 as f32;
+            let top = round_half_toward_zero(origin.y.0) + raster_bounds.origin.y.0 as f32;
+            let kind = match tile.texture_id.kind {
+                AtlasTextureKind::Monochrome => 0,
+                AtlasTextureKind::Polychrome => 1,
+                AtlasTextureKind::Subpixel => 2,
+            };
+            let glyph = ShaderTextGlyph {
+                origin: [left, top],
+                size: [
+                    tile.bounds.size.width.0 as f32,
+                    tile.bounds.size.height.0 as f32,
+                ],
+                tile: [tile.bounds.origin.x.0, tile.bounds.origin.y.0],
+                kind,
+                data: glyph.data,
+                ..Default::default()
+            };
+            placed.push((tile.texture_id, glyph));
+        }
+        if placed.is_empty() {
+            return Ok(());
+        }
+        placed.sort_by_key(|(texture, glyph)| (glyph.kind, texture.index));
+        let mut textures: Vec<(_, Range<u32>)> = Vec::new();
+        for (ix, (texture, _)) in placed.iter().enumerate() {
+            let ix = ix as u32;
+            match textures.last_mut() {
+                Some((last, range)) if last == texture => range.end = ix + 1,
+                _ => textures.push((*texture, ix..ix + 1)),
+            }
+        }
+
+        let bounds = self.snap_bounds(bounds);
+        let content_mask = self.snapped_content_mask();
+        let opacity = self.element_opacity();
+        self.next_frame.scene.insert_primitive(PaintSurface {
+            order: 0,
+            bounds,
+            content_mask,
+            content: ShaderContent::Text {
+                text,
+                glyphs: placed.into_iter().map(|(_, glyph)| glyph).collect(),
+                textures: textures.into(),
+            },
+            opacity,
+        });
+        Ok(())
     }
 
     /// Removes an image from the sprite atlas.

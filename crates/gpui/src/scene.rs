@@ -1,3 +1,4 @@
+// Changed from GPUI 0.3.0 by Alkaline: see "About this fork" in README.md.
 // todo("windows"): remove
 #![cfg_attr(windows, allow(dead_code))]
 
@@ -11,7 +12,15 @@ use crate::{
 };
 use smallvec::SmallVec;
 use std::{
-    collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc, slice, time::Duration,
+    collections::VecDeque,
+    fmt::Debug,
+    iter::Peekable,
+    num::NonZeroU64,
+    ops::Range,
+    rc::Rc,
+    slice,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
 };
 
 #[expect(missing_docs)]
@@ -65,7 +74,11 @@ pub struct Scene {
     pub surfaces: Vec<PaintSurface>,
     pub native_views: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
+    /// Which contents this has, or zero while they can change.
+    revision: u64,
 }
+
+static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
 
 #[expect(missing_docs)]
 impl Scene {
@@ -84,6 +97,13 @@ impl Scene {
         self.surfaces.clear();
         self.native_views.clear();
         self.animations.clear();
+        self.revision = 0;
+    }
+
+    /// Tells the contents of finished scenes apart, so that a renderer needn't
+    /// upload the same ones again. `None` if they aren't finished.
+    pub fn revision(&self) -> Option<NonZeroU64> {
+        NonZeroU64::new(self.revision)
     }
 
     /// Inserts a sprite that [`Self::advance_animations`] keeps moving. The
@@ -118,6 +138,10 @@ impl Scene {
     /// Moves every animated sprite to its pose at `elapsed` time on the app's
     /// synced animation clock, without the scene being rebuilt.
     pub(crate) fn advance_animations(&mut self, elapsed: Duration) {
+        if self.animations.is_empty() {
+            return;
+        }
+        self.revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
         for animation in &self.animations {
             let Some(sprite) = self.monochrome_sprites.get_mut(animation.sprite_index) else {
                 continue;
@@ -305,6 +329,7 @@ impl Scene {
 
     pub fn finish(&mut self) {
         debug_assert!(self.layer_stack.is_empty(), "unbalanced scene layers");
+        self.revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
         let keys = &mut Vec::new();
         sort_in_place(&mut self.shadows, keys, |shadow| (shadow.order, 0));
         sort_in_place(&mut self.quads, keys, |quad| (quad.order, 0));
@@ -1172,6 +1197,10 @@ pub struct PaintSurface {
     pub content_mask: ContentMask<ScaledPixels>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub image_buffer: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
+    #[cfg(target_os = "windows")]
+    pub content: crate::ShaderContent,
+    #[cfg(target_os = "windows")]
+    pub opacity: f32,
 }
 
 impl From<PaintSurface> for Primitive {

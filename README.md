@@ -1,5 +1,16 @@
 # GPUI
 
+## About this fork
+
+This is [GPUI](https://github.com/zed-industries/gpui) 0.3.0 with one addition, made for [V.IV Player](https://github.com/Alkaline-Dreams/viv-player): on Windows, apps can draw with Direct3D shaders of their own. It isn't affiliated with Zed Industries. For anything else, use the original.
+
+* `ShaderSurface` and `Window::paint_shader_surface` draw a picture with a shader.
+* `ShaderText` and `Window::paint_shader_text` draw text with a shader.
+* `Window::present_again` shows their next frame without drawing any views.
+
+The new files are `shader_surface.rs` and `shader_text.rs` in `crates/gpui/src`, and `shader_surfaces.rs` and `shader_texts.rs` in `crates/gpui_renderer_d3d11/src`. The files that were changed say so in their first line, apart from this one and `RELEASE_NOTES.md`. All of it is under Apache-2.0, like GPUI.
+
+The rest of this page is GPUI's own.
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/zed-industries/gpui/blob/main/LICENSE-APACHE)
 [![Crates.io](https://img.shields.io/crates/v/gpui.svg)](https://crates.io/crates/gpui)
 [![Downloads](https://img.shields.io/crates/d/gpui.svg)](https://crates.io/crates/gpui)

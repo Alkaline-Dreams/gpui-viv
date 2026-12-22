@@ -42,6 +42,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Added
 
+- gpui: Draw with an application's own shaders on Windows, with `ShaderSurface` and `Window::paint_shader_surface`. Text can be drawn the same way, with `ShaderText` and `Window::paint_shader_text`. `Window::present_again` shows their next frame without drawing any views.
+
 ### Changed
 
 ### Fixed
