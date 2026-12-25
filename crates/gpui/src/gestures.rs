@@ -514,6 +514,19 @@ const VELOCITY_ASSUME_STOPPED_GAP: Duration = Duration::from_millis(40);
 
 const VELOCITY_MAX_SAMPLES: usize = 20;
 
+/// How far before a frame a resampled touch is looked up, so that there is
+/// usually a sample on either side of that moment (`RESAMPLE_LATENCY` in
+/// Android's `InputTransport`).
+const RESAMPLE_LATENCY: Duration = Duration::from_millis(5);
+
+/// The furthest a resampled touch may be carried past its newest sample
+/// (`RESAMPLE_MAX_PREDICTION` in Android's `InputTransport`).
+const RESAMPLE_MAX_PREDICTION: Duration = Duration::from_millis(8);
+
+/// Samples closer together than this were delivered in one go: the time
+/// between them says nothing about the finger's speed.
+const RESAMPLE_MIN_GAP: Duration = Duration::from_millis(2);
+
 /// The portable recognizer behind raw touch input: it watches the
 /// [`TouchEvent`] stream for one touch at a time and resolves it into either
 /// a tap or a pan, following the competition model described in the module
@@ -531,6 +544,9 @@ pub(crate) struct TouchGestureRecognizer {
     state: TouchGestureState,
     momentum: Option<Momentum>,
     last_tap: Option<CompletedTap>,
+    /// Whether pans and claimed drags move once per frame, through
+    /// [`Self::tick_touch`], instead of with every event.
+    resampling: bool,
 }
 
 /// A semantic event recognized from raw touches, ready to dispatch through
@@ -620,7 +636,12 @@ impl TouchGestureRecognizer {
             state: TouchGestureState::Idle,
             momentum: None,
             last_tap: None,
+            resampling: false,
         }
+    }
+
+    pub(crate) fn set_resampling(&mut self, resampling: bool) {
+        self.resampling = resampling;
     }
 
     pub(crate) fn handle_event(
@@ -744,6 +765,10 @@ impl TouchGestureRecognizer {
                     }
                     touch.velocity_tracker.push(now, event.position);
                     touch.last_position = event.position;
+                    if self.resampling && event.predicted_position.is_none() {
+                        self.state = TouchGestureState::Panning { touch, axis };
+                        return recognized;
+                    }
                     let mut target = event.predicted_position.unwrap_or(event.position);
                     let mut delta = target - touch.emitted_position;
                     lock_delta_to_axis(&mut delta, axis);
@@ -778,6 +803,11 @@ impl TouchGestureRecognizer {
                 }
                 TouchGestureState::TouchDragging(mut touch) if touch.id == event.id => {
                     touch.last_position = event.position;
+                    if self.resampling && event.predicted_position.is_none() {
+                        touch.velocity_tracker.push(now, event.position);
+                        self.state = TouchGestureState::TouchDragging(touch);
+                        return recognized;
+                    }
                     recognized.push(RecognizedTouchGesture::TouchDrag(TouchDragEvent {
                         phase: TouchPhase::Moved,
                         start_position: touch.start_position,
@@ -1023,6 +1053,70 @@ impl TouchGestureRecognizer {
         };
     }
 
+    /// Whether a resampled touch is still moving, so that [`Self::tick_touch`]
+    /// has to be called for the next frame.
+    pub(crate) fn has_moving_touch(&self) -> bool {
+        self.has_moving_touch_at(Instant::now())
+    }
+
+    fn has_moving_touch_at(&self, now: Instant) -> bool {
+        let (TouchGestureState::Panning { touch, .. } | TouchGestureState::TouchDragging(touch)) =
+            &self.state
+        else {
+            return false;
+        };
+        self.resampling
+            && touch
+                .velocity_tracker
+                .latest_sample_time()
+                .is_some_and(|latest| now.duration_since(latest) <= VELOCITY_ASSUME_STOPPED_GAP)
+    }
+
+    /// Moves a pan or a claimed drag to where the touch is as of this frame.
+    ///
+    /// Touch events and frames come at times of their own. If content moved
+    /// with each event, some frames would show no movement and others that of
+    /// two events, so a finger moving steadily would scroll in jerks.
+    pub(crate) fn tick_touch(&mut self) -> Option<RecognizedTouchGesture> {
+        self.tick_touch_at(Instant::now())
+    }
+
+    fn tick_touch_at(&mut self, now: Instant) -> Option<RecognizedTouchGesture> {
+        if !self.resampling {
+            return None;
+        }
+        match &mut self.state {
+            TouchGestureState::Panning { touch, axis } => {
+                let target = touch.velocity_tracker.resample(now)?;
+                let mut delta = target - touch.emitted_position;
+                lock_delta_to_axis(&mut delta, *axis);
+                // Wait where the content already is ahead of the touch.
+                if delta == Point::default() || movements_oppose(delta, touch.last_movement) {
+                    return None;
+                }
+                touch.emitted_position = target;
+                Some(RecognizedTouchGesture::Scroll(scroll_event(
+                    touch.start_position,
+                    delta,
+                    TouchPhase::Moved,
+                )))
+            }
+            TouchGestureState::TouchDragging(touch) => {
+                let target = touch.velocity_tracker.resample(now)?;
+                if target == touch.emitted_position {
+                    return None;
+                }
+                touch.emitted_position = target;
+                Some(RecognizedTouchGesture::TouchDrag(TouchDragEvent {
+                    phase: TouchPhase::Moved,
+                    start_position: touch.start_position,
+                    position: target,
+                }))
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn has_momentum(&self) -> bool {
         self.momentum.is_some()
     }
@@ -1097,6 +1191,53 @@ impl VelocityTracker {
 
     fn latest_sample_time(&self) -> Option<Instant> {
         self.samples.back().map(|(time, _)| *time)
+    }
+
+    /// Where the touch was [`RESAMPLE_LATENCY`] before `now`: between the two
+    /// samples around that moment or, if it's after the newest one, a little
+    /// further along.
+    fn resample(&self, now: Instant) -> Option<Point<Pixels>> {
+        let &(newest_time, newest) = self.samples.back()?;
+        let at = now.checked_sub(RESAMPLE_LATENCY)?;
+        let between = |from: Point<Pixels>, to: Point<Pixels>, part: f32| {
+            point(
+                from.x + (to.x - from.x) * part,
+                from.y + (to.y - from.y) * part,
+            )
+        };
+        if at < newest_time {
+            let mut later = (newest_time, newest);
+            for &(time, position) in self.samples.iter().rev().skip(1) {
+                if time <= at {
+                    let part = at.duration_since(time).as_secs_f32()
+                        / later.0.duration_since(time).as_secs_f32();
+                    return Some(between(position, later.1, part));
+                }
+                later = (time, position);
+            }
+            return Some(later.1);
+        }
+        let previous = self
+            .samples
+            .iter()
+            .rev()
+            .find(|(time, _)| newest_time.duration_since(*time) >= RESAMPLE_MIN_GAP);
+        let Some(&(previous_time, previous)) = previous else {
+            return Some(newest);
+        };
+        let gap = newest_time.duration_since(previous_time);
+        if gap > VELOCITY_ASSUME_STOPPED_GAP {
+            return Some(newest);
+        }
+        let ahead = at
+            .duration_since(newest_time)
+            .min(RESAMPLE_MAX_PREDICTION)
+            .min(gap * 3 / 4);
+        Some(between(
+            previous,
+            newest,
+            1. + ahead.as_secs_f32() / gap.as_secs_f32(),
+        ))
     }
 
     /// The velocity at the newest sample, in pixels per second.
@@ -2317,6 +2458,133 @@ mod tests {
 
         assert!(recognizer.offer_long_press(completed_touch).is_none());
         assert!(recognizer.offer_long_press(replacement_touch).is_some());
+    }
+
+    /// Moves a finger down 1px per ms, seen every 10ms, with frames every
+    /// 16ms. Returns how far the content moved in each frame, and the
+    /// recognizer as of the last one.
+    fn steady_pan(resampling: bool) -> (Vec<f32>, TouchGestureRecognizer, Instant) {
+        let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+        recognizer.set_resampling(resampling);
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let touch = TouchId(1);
+        let moved = |gesture: &RecognizedTouchGesture| match gesture {
+            RecognizedTouchGesture::Scroll(scroll) => {
+                f32::from(scroll.delta.pixel_delta(px(16.)).y)
+            }
+            other => panic!("expected scroll, got {other:?}"),
+        };
+        recognizer.handle_event_at(&touch_event(touch, TouchPhase::Started, 0., 0.), start);
+        let (mut steps, mut step) = (Vec::new(), 0.);
+        for ms in 1..=320 {
+            if ms % 10 == 0 {
+                let event = touch_event(touch, TouchPhase::Moved, 0., ms as f32);
+                let gestures = recognizer.handle_event_at(&event, at(ms));
+                step += gestures.iter().map(moved).sum::<f32>();
+            }
+            if ms % 16 == 0 {
+                step += recognizer
+                    .tick_touch_at(at(ms))
+                    .iter()
+                    .map(moved)
+                    .sum::<f32>();
+                steps.push(step);
+                step = 0.;
+            }
+        }
+        (steps, recognizer, at(320))
+    }
+
+    #[test]
+    fn resampled_pans_move_evenly() {
+        let uneven = |steps: &[f32]| {
+            steps[4..]
+                .iter()
+                .map(|step| (step - 16.).abs())
+                .fold(0., f32::max)
+        };
+        let (steps, ..) = steady_pan(false);
+        assert!(uneven(&steps) > 3., "{steps:?}");
+        let (steps, mut recognizer, now) = steady_pan(true);
+        assert!(uneven(&steps) < 0.01, "{steps:?}");
+
+        // It ends up where the finger let go.
+        assert!(recognizer.has_moving_touch_at(now));
+        let later = now + Duration::from_millis(100);
+        assert!(!recognizer.has_moving_touch_at(later));
+        let released = recognizer
+            .handle_event_at(&touch_event(TouchId(1), TouchPhase::Ended, 0., 320.), later);
+        let [RecognizedTouchGesture::Scroll(scroll)] = released.as_slice() else {
+            panic!("expected scroll, got {released:?}");
+        };
+        let total = steps.iter().sum::<f32>() + f32::from(scroll.delta.pixel_delta(px(16.)).y);
+        assert!((total - 320.).abs() < 0.01, "{total}");
+        assert!(recognizer.tick_touch_at(later).is_none());
+    }
+
+    #[test]
+    fn resampled_pans_fling_just_as_far() {
+        let fling = |resampling| {
+            let (steps, mut recognizer, now) = steady_pan(resampling);
+            let y = |gesture: &RecognizedTouchGesture| match gesture {
+                RecognizedTouchGesture::Scroll(scroll) => {
+                    f32::from(scroll.delta.pixel_delta(px(16.)).y)
+                }
+                other => panic!("expected scroll, got {other:?}"),
+            };
+            let released = recognizer.handle_event_at(
+                &touch_event(TouchId(1), TouchPhase::Ended, 0., 320.),
+                now + Duration::from_millis(1),
+            );
+            let mut total = steps.iter().sum::<f32>() + released.iter().map(y).sum::<f32>();
+            let mut now = now;
+            while recognizer.has_momentum() {
+                now += Duration::from_millis(16);
+                let step = recognizer.tick_momentum_at(now).iter().map(y).sum::<f32>();
+                assert!(step >= 0.);
+                total += step;
+            }
+            total
+        };
+        let (with, without) = (fling(true), fling(false));
+        assert!(without > 330., "{without}");
+        assert!((with - without).abs() < 0.1, "{with} instead of {without}");
+    }
+    #[test]
+    fn resampled_touches_are_carried_only_a_little_further() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut samples = VelocityTracker::default();
+        samples.push(at(0), point(px(0.), px(0.)));
+        assert_eq!(samples.resample(at(10)), Some(point(px(0.), px(0.))));
+        samples.push(at(16), point(px(0.), px(16.)));
+        let y = |ms| f32::from(samples.resample(at(ms)).unwrap().y).round();
+        assert_eq!((y(13), y(21), y(25), y(200)), (8., 16., 20., 24.));
+
+        // Two that came at once don't make it any quicker.
+        samples.push(at(17), point(px(0.), px(17.)));
+        let y = f32::from(samples.resample(at(200)).unwrap().y).round();
+        assert_eq!(y, 25.);
+    }
+
+    #[test]
+    fn resampled_drags_follow_the_touch() {
+        let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+        recognizer.set_resampling(true);
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let touch = TouchId(1);
+        recognizer.handle_event_at(&touch_event(touch, TouchPhase::Started, 0., 0.), start);
+        assert!(recognizer.offer_touch_drag(touch).is_some());
+        recognizer.resolve_touch_drag(true);
+        let event = touch_event(touch, TouchPhase::Moved, 20., 0.);
+        assert!(recognizer.handle_event_at(&event, at(20)).is_empty());
+        let Some(RecognizedTouchGesture::TouchDrag(drag)) = recognizer.tick_touch_at(at(15)) else {
+            panic!("expected a drag");
+        };
+        assert_eq!(drag.phase, TouchPhase::Moved);
+        assert!((f32::from(drag.position.x) - 10.).abs() < 0.01);
     }
 
     fn touch_event(id: TouchId, phase: TouchPhase, x: f32, y: f32) -> TouchEvent {

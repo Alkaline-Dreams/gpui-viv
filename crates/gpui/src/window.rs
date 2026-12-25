@@ -1588,6 +1588,7 @@ pub struct Window {
     last_input_modality: InputModality,
     touch_gestures: TouchGestureRecognizer,
     touch_prediction_enabled: bool,
+    touch_tick_scheduled: bool,
     long_press_timer: Option<Task<()>>,
     long_press_capture: Option<EntityId>,
     pub(crate) refreshing: bool,
@@ -2791,6 +2792,7 @@ impl Window {
                     .map_or_else(GestureTuning::default, |gestures| gestures.tuning()),
             ),
             touch_prediction_enabled: true,
+            touch_tick_scheduled: false,
             long_press_timer: None,
             long_press_capture: None,
             refreshing: false,
@@ -6943,6 +6945,14 @@ impl Window {
         self.touch_prediction_enabled = enabled;
     }
 
+    /// Sets whether recognized touch pans and claimed touch drags move once per
+    /// frame, to where the touch was just before it, instead of with every
+    /// event. For platforms that deliver touches out of step with frames, which
+    /// makes a steadily moving finger scroll in jerks. Defaults to false.
+    pub fn set_touch_resampling_enabled(&mut self, enabled: bool) {
+        self.touch_gestures.set_resampling(enabled);
+    }
+
     /// Runs the portable gesture recognizer over a raw touch event and
     /// dispatches whatever it resolves (scroll steps, synthesized taps)
     /// through the ordinary mouse-event path.
@@ -6983,6 +6993,21 @@ impl Window {
         if self.touch_gestures.has_momentum() {
             self.schedule_touch_momentum_tick();
         }
+        self.schedule_touch_tick();
+    }
+
+    fn schedule_touch_tick(&mut self) {
+        if self.touch_tick_scheduled || !self.touch_gestures.has_moving_touch() {
+            return;
+        }
+        self.touch_tick_scheduled = true;
+        self.on_next_frame(|window, cx| {
+            window.touch_tick_scheduled = false;
+            if let Some(gesture) = window.touch_gestures.tick_touch() {
+                window.dispatch_recognized_touch_gesture(gesture, cx);
+            }
+            window.schedule_touch_tick();
+        });
     }
 
     fn dispatch_recognized_touch_gesture(&mut self, gesture: RecognizedTouchGesture, cx: &mut App) {
