@@ -1,3 +1,5 @@
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+use crate::shader_surfaces::ShaderSurfaces;
 use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
@@ -204,6 +206,8 @@ struct WgpuResources {
     globals_buffer: wgpu::Buffer,
     globals_bind_group: wgpu::BindGroup,
     instance_data: InstanceData,
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    shader_surfaces: ShaderSurfaces,
 }
 
 struct CachedTextureBindGroup {
@@ -1276,6 +1280,8 @@ impl WgpuRendererCore {
             ],
         });
         let max_texture_size = device.limits().max_texture_dimension_2d;
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        let shader_surfaces = ShaderSurfaces::new(&device, target_format, DEPTH_FORMAT);
 
         Self {
             resources: WgpuResources {
@@ -1288,6 +1294,8 @@ impl WgpuRendererCore {
                 globals_buffer,
                 globals_bind_group,
                 instance_data,
+                #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+                shader_surfaces,
             },
             atlas,
             gamma_offset,
@@ -1327,6 +1335,10 @@ impl WgpuRendererCore {
             self.dual_source_blending,
             self.uses_texture_instance_data,
         );
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        self.resources
+            .shader_surfaces
+            .set_surface_format(surface_format);
     }
 
     fn resources_mut(&mut self) -> &mut WgpuResources {
@@ -1430,6 +1442,17 @@ impl WgpuRendererCore {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("main_encoder"),
                 });
+
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        if !scene.surfaces.is_empty() {
+            let resources = &mut self.resources;
+            resources.shader_surfaces.draw_images(
+                &resources.device,
+                &resources.queue,
+                &mut encoder,
+                &scene.surfaces,
+            );
+        }
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1557,8 +1580,25 @@ impl WgpuRendererCore {
                             &mut pass,
                         )?;
                     }
-                    // Surfaces are macOS-only for video playback and are not
-                    // implemented by the WGPU renderer.
+                    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+                    PrimitiveBatch::Surfaces(range) => {
+                        let resources = self.resources();
+                        let mut drew = false;
+                        for surface in &scene.surfaces[range] {
+                            drew |= resources.shader_surfaces.draw_on_window(
+                                &resources.queue,
+                                &mut pass,
+                                surface,
+                                size.width.0 as u32,
+                                size.height.0 as u32,
+                            );
+                        }
+                        if drew {
+                            pass.set_scissor_rect(0, 0, size.width.0 as u32, size.height.0 as u32);
+                            pass.set_bind_group(0, &resources.globals_bind_group, &[]);
+                        }
+                    }
+                    #[cfg(any(target_os = "macos", target_os = "ios"))]
                     PrimitiveBatch::Surfaces(_surfaces) => {}
                     // Native views are only composited by the Metal renderer.
                     PrimitiveBatch::NativeViews(_) => {}

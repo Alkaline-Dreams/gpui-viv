@@ -49,9 +49,9 @@ mod path_winding;
 mod platform;
 mod platform_scheduler;
 mod scene;
-#[cfg(target_os = "windows")]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 mod shader_surface;
-#[cfg(target_os = "windows")]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 mod shader_text;
 mod shared_uri;
 mod spring;
@@ -142,9 +142,9 @@ pub use platform::*;
 pub use profiler::*;
 pub use refineable::*;
 pub use scene::*;
-#[cfg(target_os = "windows")]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub use shader_surface::*;
-#[cfg(target_os = "windows")]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub use shader_text::*;
 pub use shared_uri::*;
 pub use spring::*;

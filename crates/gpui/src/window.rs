@@ -3377,7 +3377,7 @@ impl Window {
 
     /// Present the last frame again, without drawing any views. The shader
     /// surfaces in it get their current frames.
-    #[cfg(target_os = "windows")]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     pub fn present_again(&self) {
         self.needs_present.set(true);
         self.platform_window.schedule_frame();
@@ -6065,7 +6065,7 @@ impl Window {
     /// frame at the current z-index.
     ///
     /// This method should only be called as part of the paint phase of element drawing.
-    #[cfg(target_os = "windows")]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     pub fn paint_shader_surface(&mut self, bounds: Bounds<Pixels>, shader: crate::ShaderSurface) {
         use crate::PaintSurface;
 
@@ -6087,7 +6087,7 @@ impl Window {
     /// next frame at the current z-index. Nothing shows outside of `bounds`.
     ///
     /// This method should only be called as part of the paint phase of element drawing.
-    #[cfg(target_os = "windows")]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     pub fn paint_shader_text(
         &mut self,
         bounds: Bounds<Pixels>,

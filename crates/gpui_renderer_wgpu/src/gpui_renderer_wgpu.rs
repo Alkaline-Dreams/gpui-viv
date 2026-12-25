@@ -1,4 +1,6 @@
 mod cosmic_text_system;
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+mod shader_surfaces;
 mod wgpu_atlas;
 mod wgpu_context;
 mod wgpu_renderer;
