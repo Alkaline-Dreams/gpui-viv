@@ -49,6 +49,7 @@ where
             ..Interactivity::new()
         },
         scroll_handle: None,
+        space_above: Pixels::ZERO,
         sizing_behavior: ListSizingBehavior::default(),
         horizontal_sizing_behavior: ListHorizontalSizingBehavior::default(),
     }
@@ -64,6 +65,7 @@ pub struct UniformList {
     decorations: Vec<Box<dyn UniformListDecoration>>,
     interactivity: Interactivity,
     scroll_handle: Option<UniformListScrollHandle>,
+    space_above: Pixels,
     sizing_behavior: ListSizingBehavior,
     horizontal_sizing_behavior: ListHorizontalSizingBehavior,
 }
@@ -342,9 +344,10 @@ impl Element for UniformList {
             .interactivity
             .compute_style(global_id, None, window, cx);
         let border = style.border_widths.to_pixels(window.rem_size());
-        let padding = style
+        let mut padding = style
             .padding
             .to_pixels(bounds.size.into(), window.rem_size());
+        padding.top += self.space_above;
 
         let padded_bounds = Bounds::from_corners(
             bounds.origin + point(border.left + padding.left, border.top + padding.top),
@@ -383,7 +386,8 @@ impl Element for UniformList {
             global_id,
             inspector_id,
             bounds,
-            content_size,
+            // The padding is added to this, but not the space above.
+            content_size + size(Pixels::ZERO, self.space_above),
             window,
             cx,
             |_style, mut scroll_offset, hitbox, window, cx| {
@@ -642,6 +646,15 @@ impl UniformList {
                 self.interactivity.base_style.overflow.x = Some(Overflow::Scroll);
             }
         }
+        self
+    }
+
+    /// Leaves space above the first item, which scrolls along with the items.
+    ///
+    /// Unlike padding, it can be taller than the list itself, so there's room for
+    /// a header of any height.
+    pub fn with_space_above(mut self, space: Pixels) -> Self {
+        self.space_above = space;
         self
     }
 
@@ -925,5 +938,53 @@ mod test {
             .map(|ix| (ix, px(-16.0 + 24.0 * (ix - 9_000_002) as f32)))
             .collect::<Vec<_>>();
         assert_eq!(item_tops, expected_tops);
+    }
+
+    #[gpui::test]
+    fn test_space_above_taller_than_the_list(cx: &mut TestAppContext) {
+        use crate::{
+            Context, UniformListScrollHandle, Window, point, prelude::*, px, uniform_list,
+        };
+        use std::{cell::RefCell, ops::Range, rc::Rc};
+
+        struct TestView {
+            scroll_handle: UniformListScrollHandle,
+            drawn: Rc<RefCell<Range<usize>>>,
+        }
+
+        impl Render for TestView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let drawn = self.drawn.clone();
+                uniform_list("entries", 10, move |range: Range<usize>, _, _| {
+                    *drawn.borrow_mut() = range.clone();
+                    range.map(|_| crate::div().h(px(20.))).collect()
+                })
+                .track_scroll(&self.scroll_handle)
+                .with_space_above(px(300.))
+                .h(px(100.))
+            }
+        }
+
+        let scroll_handle = UniformListScrollHandle::new();
+        let drawn = Rc::new(RefCell::new(0..0));
+        let (view, cx) = cx.add_window_view(|_, _| TestView {
+            scroll_handle: scroll_handle.clone(),
+            drawn: drawn.clone(),
+        });
+        cx.run_until_parked();
+        let handle = scroll_handle.0.borrow().base_handle.clone();
+        assert_eq!(handle.bounds().size.height, px(100.));
+        assert_eq!(handle.max_offset().y, px(400.));
+        assert!(drawn.borrow().is_empty());
+
+        let mut scrolled_to = |y: f32| {
+            handle.set_offset(point(px(0.), px(-y)));
+            view.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            drawn.borrow().clone()
+        };
+        assert_eq!(scrolled_to(230.), 0..2);
+        assert_eq!(scrolled_to(340.), 2..7);
+        assert_eq!(scrolled_to(400.), 5..10);
     }
 }
