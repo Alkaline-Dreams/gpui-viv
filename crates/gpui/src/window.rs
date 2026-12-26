@@ -29,7 +29,9 @@ use crate::{
     WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
 };
 
-use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
+use crate::gestures::{
+    GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer, TouchScrolled,
+};
 use crate::interactive::TouchEvent;
 use anyhow::{Context as _, Result, anyhow};
 use derive_more::{Deref, DerefMut};
@@ -1587,6 +1589,7 @@ pub struct Window {
     pub(crate) window_profiler: profiler::WindowProfiler,
     last_input_modality: InputModality,
     touch_gestures: TouchGestureRecognizer,
+    pub(crate) touch_scrolled: TouchScrolled,
     touch_prediction_enabled: bool,
     touch_tick_scheduled: bool,
     long_press_timer: Option<Task<()>>,
@@ -2791,6 +2794,7 @@ impl Window {
                     .gestures()
                     .map_or_else(GestureTuning::default, |gestures| gestures.tuning()),
             ),
+            touch_scrolled: TouchScrolled::default(),
             touch_prediction_enabled: true,
             touch_tick_scheduled: false,
             long_press_timer: None,
@@ -6962,6 +6966,12 @@ impl Window {
             event.predicted_position = None;
         }
         let recognized_gestures = self.touch_gestures.handle_event(&event);
+        if let Some(position) = self.touch_gestures.touch_after_fling()
+            && event.phase == crate::TouchPhase::Started
+            && self.touch_scrolled.moving_at(position, Instant::now())
+        {
+            self.touch_gestures.only_stop_fling();
+        }
         if event.phase == crate::TouchPhase::Started
             && let Some(touch_drag) = self.touch_gestures.offer_touch_drag(event.id)
         {

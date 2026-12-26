@@ -6,17 +6,19 @@
 //! [`ScrollEvent`](crate::ScrollEvent)s, including post-release
 //! momentum. Long presses and touch drags can be claimed by element listeners.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::mem;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_scheduler::Instant;
 use smallvec::SmallVec;
 
 use crate::{
-    Axis, GestureEvent, InputEvent, IsZero, Modifiers, MouseButton, MouseDownEvent, MouseEvent,
-    MouseUpEvent, Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent, ScrollSource, TouchEvent,
-    TouchId, TouchPhase, point, px, seal::Sealed,
+    Axis, Bounds, GestureEvent, InputEvent, IsZero, Modifiers, MouseButton, MouseDownEvent,
+    MouseEvent, MouseUpEvent, Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent, ScrollSource,
+    TouchEvent, TouchId, TouchPhase, point, px, seal::Sealed,
 };
 
 const SCROLL_EVENT_SEPARATION: Duration = Duration::from_millis(28);
@@ -502,6 +504,18 @@ const MAX_FLING_VELOCITY: f32 = 8000.;
 /// of its own.)
 const MOMENTUM_STOP_VELOCITY: f32 = 10.;
 
+/// A touch that stops a fling slower than this, in pixels per second, may still
+/// be a tap: what it lands on has all but come to rest.
+const STOPPED_FLING_MIN_VELOCITY: f32 = 60.;
+
+/// The longest there can be between the contact a platform stops a fling with
+/// and the real one.
+const STOPPED_FLING_MAX_GAP: Duration = Duration::from_millis(20);
+
+/// A container that moved this recently is taken to be moving still. A few
+/// frames, in case one takes long.
+const SCROLLED_LATELY: Duration = Duration::from_millis(80);
+
 /// How far back the release-velocity estimate looks. Samples older than this
 /// reflect an earlier part of the gesture, not the speed at release.
 const VELOCITY_WINDOW: Duration = Duration::from_millis(100);
@@ -547,6 +561,8 @@ pub(crate) struct TouchGestureRecognizer {
     /// Whether pans and claimed drags move once per frame, through
     /// [`Self::tick_touch`], instead of with every event.
     resampling: bool,
+    /// Where and when a touch last stopped a fling that was still fast.
+    stopped_fling: Option<(Point<Pixels>, Instant)>,
 }
 
 /// A semantic event recognized from raw touches, ready to dispatch through
@@ -574,6 +590,7 @@ enum TouchGestureState {
         deadline: Instant,
         long_press_offered: bool,
         touch_drag_offered: bool,
+        after_fling: AfterFling,
     },
     /// The touch exceeded `touch_slop`: it is a pan until it ends, and its
     /// movement flows out as scroll events.
@@ -587,6 +604,17 @@ enum TouchGestureState {
     Caught(ActiveTouch),
     LongPressing(ActiveTouch),
     TouchDragging(ActiveTouch),
+}
+
+/// Whether a pending touch is the one that stopped a fling. Platforms may stop
+/// it with a contact of their own, cancelled at once, to have the real one
+/// offered as a drag.
+#[derive(Clone, Copy, PartialEq)]
+enum AfterFling {
+    No,
+    Yes,
+    /// It was meant for the content it stopped, so it can only pan.
+    OnlyStops,
 }
 
 struct ActiveTouch {
@@ -629,6 +657,72 @@ struct Momentum {
     emitted_distance: f32,
 }
 
+impl Momentum {
+    /// How fast it goes, in pixels per second.
+    fn speed_at(&self, now: Instant, physics: ScrollPhysics) -> f32 {
+        let step = Duration::from_millis(8);
+        let elapsed = now.duration_since(self.started_at);
+        let travelled = physics.fling_distance(self.speed, elapsed + step)
+            - physics.fling_distance(self.speed, elapsed);
+        travelled / step.as_secs_f32()
+    }
+}
+
+/// The containers that touches scroll, and when each last moved. A fling goes
+/// on after its container reached the end, where a tap is a tap again.
+#[derive(Default)]
+pub(crate) struct TouchScrolled(SmallVec<[ScrolledContainer; 2]>);
+
+struct ScrolledContainer {
+    offset: Rc<RefCell<Point<Pixels>>>,
+    bounds: Bounds<Pixels>,
+    /// Where it was at the last scroll event: whatever that one added is
+    /// limited to what there is to scroll only once it's laid out.
+    before: Point<Pixels>,
+    moved_at: Option<Instant>,
+    seen_at: Instant,
+}
+
+impl TouchScrolled {
+    pub(crate) fn note(
+        &mut self,
+        offset: &Rc<RefCell<Point<Pixels>>>,
+        before: Point<Pixels>,
+        bounds: Bounds<Pixels>,
+        now: Instant,
+    ) {
+        self.0
+            .retain(|it| now.duration_since(it.seen_at) <= SCROLLED_LATELY);
+        match self.0.iter_mut().find(|it| Rc::ptr_eq(&it.offset, offset)) {
+            Some(it) => {
+                if it.before != before {
+                    it.moved_at = Some(now);
+                }
+                it.before = before;
+                it.bounds = bounds;
+                it.seen_at = now;
+            }
+            None => self.0.push(ScrolledContainer {
+                offset: offset.clone(),
+                bounds,
+                before,
+                moved_at: None,
+                seen_at: now,
+            }),
+        }
+    }
+
+    /// Whether what's at `position` is moving.
+    pub(crate) fn moving_at(&self, position: Point<Pixels>, now: Instant) -> bool {
+        self.0.iter().any(|it| {
+            it.bounds.contains(&position)
+                && it
+                    .moved_at
+                    .is_some_and(|at| now.duration_since(at) <= SCROLLED_LATELY)
+        })
+    }
+}
+
 impl TouchGestureRecognizer {
     pub(crate) fn new(tuning: GestureTuning) -> Self {
         Self {
@@ -637,6 +731,7 @@ impl TouchGestureRecognizer {
             momentum: None,
             last_tap: None,
             resampling: false,
+            stopped_fling: None,
         }
     }
 
@@ -660,6 +755,9 @@ impl TouchGestureRecognizer {
         match event.phase {
             TouchPhase::Started => {
                 let caught_fling = if let Some(momentum) = self.momentum.take() {
+                    let fast = momentum.speed_at(now, self.tuning.scroll_physics)
+                        >= STOPPED_FLING_MIN_VELOCITY;
+                    self.stopped_fling = fast.then_some((event.position, now));
                     recognized.push(RecognizedTouchGesture::Scroll(scroll_event(
                         momentum.position,
                         Point::default(),
@@ -695,11 +793,21 @@ impl TouchGestureRecognizer {
                         )));
                         self.state = TouchGestureState::Caught(touch);
                     } else {
+                        let after_fling =
+                            self.stopped_fling.take().is_some_and(|(position, time)| {
+                                position == event.position
+                                    && now.duration_since(time) <= STOPPED_FLING_MAX_GAP
+                            });
                         self.state = TouchGestureState::Pending {
                             touch,
                             deadline: now + self.tuning.long_press_duration,
                             long_press_offered: false,
                             touch_drag_offered: false,
+                            after_fling: if after_fling {
+                                AfterFling::Yes
+                            } else {
+                                AfterFling::No
+                            },
                         };
                     }
                 }
@@ -710,6 +818,7 @@ impl TouchGestureRecognizer {
                     deadline,
                     long_press_offered,
                     touch_drag_offered,
+                    after_fling,
                 } if touch.id == event.id => {
                     touch.velocity_tracker.push(now, event.position);
                     touch.last_position = event.position;
@@ -742,6 +851,7 @@ impl TouchGestureRecognizer {
                             deadline,
                             long_press_offered,
                             touch_drag_offered,
+                            after_fling,
                         };
                     }
                 }
@@ -818,6 +928,13 @@ impl TouchGestureRecognizer {
                 other => self.state = other,
             },
             TouchPhase::Ended => match mem::replace(&mut self.state, TouchGestureState::Idle) {
+                TouchGestureState::Pending {
+                    touch,
+                    after_fling: AfterFling::OnlyStops,
+                    ..
+                } if touch.id == event.id => {
+                    self.last_tap = None;
+                }
                 TouchGestureState::Pending { touch, .. } if touch.id == event.id => {
                     let tap_count = match &self.last_tap {
                         Some(tap)
@@ -968,6 +1085,33 @@ impl TouchGestureRecognizer {
             },
         }
         recognized
+    }
+
+    /// Where the pending touch began, if it stopped a fast fling.
+    pub(crate) fn touch_after_fling(&self) -> Option<Point<Pixels>> {
+        match &self.state {
+            TouchGestureState::Pending {
+                touch,
+                after_fling: AfterFling::Yes,
+                ..
+            } => Some(touch.start_position),
+            _ => None,
+        }
+    }
+
+    /// Have the pending touch do nothing but stop the fling, unless it pans.
+    pub(crate) fn only_stop_fling(&mut self) {
+        if let TouchGestureState::Pending {
+            long_press_offered,
+            touch_drag_offered,
+            after_fling,
+            ..
+        } = &mut self.state
+        {
+            *long_press_offered = true;
+            *touch_drag_offered = true;
+            *after_fling = AfterFling::OnlyStops;
+        }
     }
 
     pub(crate) fn pending_long_press(&self) -> Option<(TouchId, Duration)> {
@@ -1808,6 +1952,110 @@ mod tests {
         }
         assert_eq!(last_phase, TouchPhase::Ended);
         assert!(recognizer.tick_momentum_at(time).is_none());
+    }
+
+    /// Flicks up, stops it `after` the release with a contact cancelled at once,
+    /// as platforms may, and leaves the real one pending.
+    fn stop_a_fling(after: Duration) -> (TouchGestureRecognizer, Instant) {
+        let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let flick = TouchId(1);
+        recognizer.handle_event_at(&touch_event(flick, TouchPhase::Started, 100., 300.), start);
+        for step in 1..=5 {
+            let y = 300. - step as f32 * 20.;
+            recognizer.handle_event_at(
+                &touch_event(flick, TouchPhase::Moved, 100., y),
+                at(step * 16),
+            );
+        }
+        recognizer.handle_event_at(&touch_event(flick, TouchPhase::Ended, 100., 200.), at(96));
+        assert!(recognizer.has_momentum());
+
+        let now = at(96) + after;
+        for (id, phase) in [
+            (2, TouchPhase::Started),
+            (2, TouchPhase::Cancelled),
+            (3, TouchPhase::Started),
+        ] {
+            recognizer.handle_event_at(&touch_event(TouchId(id), phase, 100., 250.), now);
+        }
+        assert!(!recognizer.has_momentum());
+        (recognizer, now)
+    }
+
+    #[test]
+    fn a_touch_that_only_stops_a_fling_is_no_tap() {
+        let (mut recognizer, now) = stop_a_fling(Duration::from_millis(100));
+        assert_eq!(
+            recognizer.touch_after_fling(),
+            Some(point(px(100.), px(250.)))
+        );
+        recognizer.only_stop_fling();
+        assert!(recognizer.pending_long_press().is_none());
+        assert!(recognizer.offer_touch_drag(TouchId(3)).is_none());
+        let end = touch_event(TouchId(3), TouchPhase::Ended, 100., 250.);
+        let lifted = now + Duration::from_millis(50);
+        assert!(recognizer.handle_event_at(&end, lifted).is_empty());
+
+        // The next one is, and not the second of two.
+        let tap = |phase| touch_event(TouchId(4), phase, 100., 250.);
+        recognizer.handle_event_at(&tap(TouchPhase::Started), lifted);
+        assert!(recognizer.touch_after_fling().is_none());
+        let recognized = recognizer.handle_event_at(&tap(TouchPhase::Ended), lifted);
+        assert!(matches!(
+            recognized.as_slice(),
+            [RecognizedTouchGesture::Tap { down, .. }] if down.click_count == 1
+        ));
+    }
+
+    #[test]
+    fn a_touch_that_stops_a_fling_can_still_pan() {
+        let (mut recognizer, now) = stop_a_fling(Duration::from_millis(100));
+        recognizer.only_stop_fling();
+        let moved = touch_event(TouchId(3), TouchPhase::Moved, 100., 200.);
+        let recognized = recognizer.handle_event_at(&moved, now + Duration::from_millis(16));
+        assert!(matches!(
+            recognized.as_slice(),
+            [RecognizedTouchGesture::Scroll(_)]
+        ));
+    }
+
+    #[test]
+    fn a_touch_on_a_fling_that_is_all_but_over_can_be_a_tap() {
+        let physics = GestureTuning::default().scroll_physics;
+        let fling = Momentum {
+            position: Point::default(),
+            direction: point(0., -1.),
+            speed: 1000.,
+            started_at: Instant::now(),
+            duration: physics.fling_duration(1000.),
+            emitted_distance: 0.,
+        };
+        let speed = |part| fling.speed_at(fling.started_at + fling.duration.mul_f32(part), physics);
+        assert!(speed(0.) > 800.);
+        assert!(speed(0.2) > STOPPED_FLING_MIN_VELOCITY);
+        assert!(speed(0.98) < STOPPED_FLING_MIN_VELOCITY);
+    }
+
+    #[test]
+    fn a_container_that_reached_its_end_is_not_moving() {
+        let mut scrolled = TouchScrolled::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let offset = Rc::default();
+        let bounds = Bounds::new(point(px(0.), px(100.)), crate::size(px(300.), px(500.)));
+        let (inside, outside) = (point(px(50.), px(150.)), point(px(50.), px(700.)));
+        for (ms, y) in [(0, 0.), (16, -20.), (32, -40.), (48, -50.)] {
+            scrolled.note(&offset, point(px(0.), px(y)), bounds, at(ms));
+        }
+        assert!(scrolled.moving_at(inside, at(60)));
+        assert!(!scrolled.moving_at(outside, at(60)));
+        // The fling goes on, but there's nothing more to scroll.
+        for ms in [64, 80, 96, 112, 128, 144] {
+            scrolled.note(&offset, point(px(0.), px(-50.)), bounds, at(ms));
+        }
+        assert!(!scrolled.moving_at(inside, at(145)));
     }
 
     #[test]
