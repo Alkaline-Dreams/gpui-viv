@@ -1,5 +1,7 @@
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 use crate::shader_surfaces::ShaderSurfaces;
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+use crate::shader_texts::ShaderTexts;
 use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
@@ -208,6 +210,8 @@ struct WgpuResources {
     instance_data: InstanceData,
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     shader_surfaces: ShaderSurfaces,
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    shader_texts: ShaderTexts,
 }
 
 struct CachedTextureBindGroup {
@@ -1282,6 +1286,8 @@ impl WgpuRendererCore {
         let max_texture_size = device.limits().max_texture_dimension_2d;
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         let shader_surfaces = ShaderSurfaces::new(&device, target_format, DEPTH_FORMAT);
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        let shader_texts = ShaderTexts::new(&device, target_format, DEPTH_FORMAT);
 
         Self {
             resources: WgpuResources {
@@ -1296,6 +1302,8 @@ impl WgpuRendererCore {
                 instance_data,
                 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
                 shader_surfaces,
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            shader_texts,
             },
             atlas,
             gamma_offset,
@@ -1338,6 +1346,10 @@ impl WgpuRendererCore {
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         self.resources
             .shader_surfaces
+            .set_surface_format(surface_format);
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        self.resources
+            .shader_texts
             .set_surface_format(surface_format);
     }
 
@@ -1451,6 +1463,20 @@ impl WgpuRendererCore {
                 &resources.queue,
                 &mut encoder,
                 &scene.surfaces,
+            );
+            resources.shader_texts.upload(
+                &resources.device,
+                &resources.queue,
+                &self.atlas,
+                &scene.surfaces,
+                gpui::ShaderTextPlacement {
+                    window_size: globals.viewport_size,
+                    gamma_ratios: self.rendering_params.gamma_ratios,
+                    grayscale_enhanced_contrast: self.rendering_params.grayscale_enhanced_contrast,
+                    subpixel_enhanced_contrast: self.rendering_params.subpixel_enhanced_contrast,
+                    is_bgr: self.is_bgr as u32,
+                    ..Default::default()
+                },
             );
         }
 
@@ -1584,7 +1610,12 @@ impl WgpuRendererCore {
                     PrimitiveBatch::Surfaces(range) => {
                         let resources = self.resources();
                         let mut drew = false;
-                        for surface in &scene.surfaces[range] {
+                        for ix in range {
+                            let surface = &scene.surfaces[ix];
+                            let window = (size.width.0 as u32, size.height.0 as u32);
+                            drew |= resources
+                                .shader_texts
+                                .draw(&mut pass, ix, surface, window);
                             drew |= resources.shader_surfaces.draw_on_window(
                                 &resources.queue,
                                 &mut pass,

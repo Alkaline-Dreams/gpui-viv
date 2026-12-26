@@ -20,6 +20,13 @@ use crate::{AtlasTextureId, FontId, GlyphId, Pixels, Point, ShaderSurface};
 ///
 /// The pixel shader returns a color as `SV_Target0`, and as `SV_Target1` how
 /// opaque each of its channels is.
+///
+/// For WGPU, `vertex` is WGSL with the entry points `vertex` and `pixel` instead,
+/// and `pixel` is empty. Group 0 has the parameters as binding 0, the placement
+/// as binding 1 and the texture as binding 2. The fields of the glyph are the
+/// vertex shader's locations 0 to 6, with the first and last four of `data` as
+/// one each. What's outside of the clip is left out already, `first_glyph` is
+/// always zero, and the pixel shader returns one color that isn't premultiplied.
 #[derive(Clone, Copy, Debug)]
 pub struct ShaderTextProgram {
     /// The vertex shader.
