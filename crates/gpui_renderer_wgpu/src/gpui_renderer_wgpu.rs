@@ -1,3 +1,4 @@
+// Changed from GPUI 0.3.0 by Alkaline: see "About this fork" in README.md.
 mod cosmic_text_system;
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 mod shader_surfaces;

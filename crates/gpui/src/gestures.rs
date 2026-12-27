@@ -1,3 +1,4 @@
+// Changed from GPUI 0.3.0 by Alkaline: see "About this fork" in README.md.
 //! Touch gesture recognition vocabulary.
 //!
 //! GPUI recognizes gestures from raw [`TouchEvent`](crate::TouchEvent)s using

@@ -2,13 +2,16 @@
 
 ## About this fork
 
-This is [GPUI](https://github.com/zed-industries/gpui) 0.3.0 with one addition, made for [V.IV Player](https://github.com/Alkaline-Dreams/viv-player): on Windows, apps can draw with Direct3D shaders of their own. It isn't affiliated with Zed Industries. For anything else, use the original.
+This is [GPUI](https://github.com/zed-industries/gpui) 0.3.0 with a few additions, made for [V.IV Player](https://github.com/Alkaline-Dreams/viv-player). Apps can draw with shaders of their own: HLSL ones with Direct3D on Windows, and WGSL ones where GPUI draws with wgpu, as on Android and Linux. Scrolling by touch is smoother too. It isn't affiliated with Zed Industries. For anything else, use the original.
 
 * `ShaderSurface` and `Window::paint_shader_surface` draw a picture with a shader.
 * `ShaderText` and `Window::paint_shader_text` draw text with a shader.
 * `Window::present_again` shows their next frame without drawing any views.
+* `Window::set_touch_resampling_enabled` moves touch pans and drags once per frame.
+* A touch that stops a fling no longer also clicks what's under it.
+* A `uniform_list` can leave space above its items.
 
-The new files are `shader_surface.rs` and `shader_text.rs` in `crates/gpui/src`, and `shader_surfaces.rs` and `shader_texts.rs` in `crates/gpui_renderer_d3d11/src`. The files that were changed say so in their first line, apart from this one and `RELEASE_NOTES.md`. All of it is under Apache-2.0, like GPUI.
+The new files are `shader_surface.rs` and `shader_text.rs` in `crates/gpui/src`, and `shader_surfaces.rs` and `shader_texts.rs` in both `crates/gpui_renderer_d3d11/src` and `crates/gpui_renderer_wgpu/src`. The files that were changed say so in their first line, apart from this one and `RELEASE_NOTES.md`. All of it is under Apache-2.0, like GPUI.
 
 The rest of this page is GPUI's own.
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/zed-industries/gpui/blob/main/LICENSE-APACHE)
